@@ -1,0 +1,125 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="robots" content="noindex">
+<title>Truck Link keyboard</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:560px;background:#161718;color:#F2F1EC;font:17px/1.4 -apple-system,system-ui,sans-serif;padding:20px 16px}
+h1{font-size:22px;margin:0 0 4px;font-weight:650}
+p{margin:0 0 16px;color:#A9ABA7}
+#note{min-height:24px;color:#F0A63A;margin:12px 0 0}
+#note.good{color:#A9ABA7}
+input,textarea{width:100%;background:#1F2022;color:#F2F1EC;border:1px solid rgba(255,255,255,.14);border-radius:8px;
+ font:inherit;font-size:20px;padding:14px}
+#code{text-transform:uppercase;letter-spacing:.08em}
+textarea{height:132px;resize:none}
+input:focus,textarea:focus{outline:2px solid #7FB2E5;outline-offset:1px}
+.row{display:flex;gap:10px;margin-top:12px}
+button{flex:1;min-height:52px;border-radius:8px;border:1px solid rgba(255,255,255,.14);background:#1F2022;color:#F2F1EC;
+ font:inherit;font-weight:600}
+button.go{background:#7FB2E5;color:#10151B;border-color:transparent}
+button.plain{border:0;background:none;color:#A9ABA7;font-weight:400;min-height:44px;margin-top:20px}
+button:active{transform:scale(.97)}
+button:disabled{opacity:.5}
+[hidden]{display:none}
+</style></head><body>
+<h1>Truck Link keyboard</h1>
+<div id="pair">
+<p>Enter the 10-character code from Settings on the truck's screen. It stays on this phone.</p>
+<input id="code" maxlength="11" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="XXXXX-XXXXX">
+<div class="row"><button class="go" id="join">Connect</button></div>
+</div>
+<div id="keys" hidden>
+<p>Tap a text field on the truck's screen, type here, then press Send.</p>
+<textarea id="box" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Type here"></textarea>
+<div class="row"><button class="go" id="send">Send</button><button id="sendenter">Send + Enter</button></div>
+<div class="row"><button id="bksp">Delete</button><button id="clear">Clear field</button><button id="enter">Enter</button></div>
+<button class="plain" id="forget">Use a different code</button>
+</div>
+<div id="note"></div>
+<script>
+var RELAY='https://ntfy.sh',ALPHABET='ABCDEFGHJKMNPQRSTVWXYZ23456789';
+var $=function(i){return document.getElementById(i)};
+var enc=new TextEncoder(),dec=new TextDecoder();
+var code='',key=null,topic='',session='',number=0,source=null,waiting={},queue=Promise.resolve();
+function note(s,good){$('note').textContent=s||'';$('note').className=good?'good':''}
+function normalize(s){var c=s.toUpperCase().split('').filter(function(ch){return ALPHABET.indexOf(ch)>=0}).join('');return c.length==10?c:null}
+function hex(buf){return Array.from(new Uint8Array(buf)).map(function(b){return b.toString(16).padStart(2,'0')}).join('')}
+function b64(bytes){var s='';bytes.forEach(function(b){s+=String.fromCharCode(b)});return btoa(s)}
+function unb64(s){return Uint8Array.from(atob(s),function(c){return c.charCodeAt(0)})}
+function setup(c){
+  code=c;session=hex(crypto.getRandomValues(new Uint8Array(8)));number=0;
+  return crypto.subtle.digest('SHA-256',enc.encode('trucklink-topic-v1:'+c)).then(function(h){
+    topic='tl'+hex(h).slice(0,40);
+    return crypto.subtle.importKey('raw',enc.encode(c),'PBKDF2',false,['deriveKey']);
+  }).then(function(base){
+    return crypto.subtle.deriveKey({name:'PBKDF2',salt:enc.encode('trucklink-keys-v1'),iterations:100000,hash:'SHA-256'},
+      base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  }).then(function(k){key=k;listen()});
+}
+function listen(){
+  if(source)source.close();
+  source=new EventSource(RELAY+'/'+topic+'a/sse');
+  source.onmessage=function(e){
+    var m;try{m=JSON.parse(e.data).message}catch(x){return}
+    if(!m)return;
+    var raw;try{raw=unb64(m)}catch(x){return}
+    crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12)},key,raw.slice(12)).then(function(p){
+      var parts=dec.decode(p).split('\n');
+      if(parts[0]!='v1'||parts[1]!=session)return;
+      var w=waiting[parts[2]];if(w){delete waiting[parts[2]];w(parts[3])}
+    }).catch(function(){});
+  };
+}
+function post(ops){
+  var n=++number,iv=crypto.getRandomValues(new Uint8Array(12));
+  var plain='v1\n'+session+'\n'+n+'\n'+Date.now()+'\n'+ops.join('\u001e');
+  return crypto.subtle.encrypt({name:'AES-GCM',iv:iv},key,enc.encode(plain)).then(function(ct){
+    var all=new Uint8Array(12+ct.byteLength);all.set(iv);all.set(new Uint8Array(ct),12);
+    var answer=new Promise(function(done){waiting[n]=done;setTimeout(function(){if(waiting[n]){delete waiting[n];done('silent')}},6000)});
+    return fetch(RELAY+'/'+topic,{method:'POST',headers:{'Cache':'no','Firebase':'no'},body:b64(all)}).then(function(r){
+      if(r.status==429){delete waiting[n];return 'limit'}
+      if(!r.ok){delete waiting[n];return 'relay'}
+      return answer;
+    },function(){delete waiting[n];return 'offline'});
+  });
+}
+var WORDS={
+  ok:'',
+  nofield:'Tap a text field on the truck first.',
+  silent:"The truck didn't answer. Check the code, that the switch is on in Settings, and that the truck has internet.",
+  clock:"The truck refused it because this phone's clock and the truck's differ by more than two minutes.",
+  bad:'The truck did not understand that.',
+  limit:'The relay is limiting this phone for now. Wait a minute and try again.',
+  relay:'The relay had a problem. Try again.',
+  offline:'This phone has no internet.'
+};
+function send(ops,after){
+  queue=queue.then(function(){return post(ops)}).then(function(status){
+    note(WORDS[status]===undefined?WORDS.bad:WORDS[status]);
+    if(status=='ok'&&after)after();
+  });
+}
+function show(on){$('pair').hidden=on;$('keys').hidden=!on;if(on)$('box').focus()}
+function connect(c){
+  note('Connecting',true);$('join').disabled=true;
+  setup(c).then(function(){return post(['p'])}).then(function(status){
+    $('join').disabled=false;
+    if(status=='ok'){localStorage.setItem('code',c);note('Connected to the truck.',true);show(true)}
+    else{note(status=='silent'?"No truck answered for that code. Check the code, that “Over the internet” is on in Settings, and that the truck has internet.":WORDS[status]||WORDS.bad);show(false)}
+  }).catch(function(){ $('join').disabled=false;note('This browser cannot encrypt. Open the page with https in Safari or Chrome.')});
+}
+$('join').onclick=function(){var c=normalize($('code').value);if(!c){note('The code is 10 letters and numbers.');return}connect(c)};
+$('code').addEventListener('keydown',function(e){if(e.key=='Enter')$('join').onclick()});
+function text(){var t=$('box').value;return t?['t\n'+t.slice(0,2000)]:[]}
+function cleared(){$('box').value='';$('box').focus()}
+$('send').onclick=function(){var o=text();if(o.length)send(o,cleared);else $('box').focus()};
+$('sendenter').onclick=function(){send(text().concat(['e']),cleared)};
+$('bksp').onclick=function(){send(['b\n1']);$('box').focus()};
+$('clear').onclick=function(){send(['c'],cleared)};
+$('enter').onclick=function(){send(['e']);$('box').focus()};
+$('forget').onclick=function(){localStorage.removeItem('code');if(source)source.close();note('');$('code').value='';show(false)};
+var saved=localStorage.getItem('code');
+if(saved&&normalize(saved)){$('code').value=saved.slice(0,5)+'-'+saved.slice(5);connect(saved)}
+</script></body></html>
