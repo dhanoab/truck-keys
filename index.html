@@ -120,6 +120,8 @@ $('bksp').onclick=function(){send(['b\n1']);$('box').focus()};
 $('clear').onclick=function(){send(['c'],cleared)};
 $('enter').onclick=function(){send(['e']);$('box').focus()};
 $('forget').onclick=function(){localStorage.removeItem('code');if(source)source.close();note('');$('code').value='';show(false)};
-var saved=localStorage.getItem('code');
+var fromLink=normalize(decodeURIComponent((location.hash||'').slice(1)));
+if(location.hash)history.replaceState(null,'',location.pathname);
+var saved=fromLink||localStorage.getItem('code');
 if(saved&&normalize(saved)){$('code').value=saved.slice(0,5)+'-'+saved.slice(5);connect(saved)}
 </script></body></html>
